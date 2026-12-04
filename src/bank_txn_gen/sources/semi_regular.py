@@ -10,24 +10,27 @@ from faker import Faker
 from ..counterparty import Counterparty, generate_counterparty
 from ..models import Transaction
 from ..persona import Persona
-from .base import Source, outflow
+from .base import Source, inflow, outflow
 
 
 @dataclass(frozen=True)
 class WeeklyRule:
-    name: str
-    min_per_week: int
-    max_per_week: int
-    weekday_weights: list[float]
-    amount_mean: float
-    amount_stddev: float
-    amount_min: float
-    purpose: str
-    amount_max: float | None = None
-    expected_per_week: float | None = None
-    counterparty: str | None = None  # key into persona.counterparties
+    name: str  # label for the rule (only for log + required)
+    min_per_week: int  # guaranteed bookings per week
+    max_per_week: int  # upper limit per week
+    weekday_weights: list[float]  # 7 weight numbers Mon..Sun
+    amount_mean: float  # avg amount in EUR
+    amount_stddev: float  # spread (normal distribution)
+    amount_min: float  # lower clamp for the amount
+    purpose: str | list[str]  # "Verwendungszweck" or list of templates
+    amount_max: float | None = None  # optional, upper clamp for the amount
+    expected_per_week: float | None = None  # optional, average bookings per week
+    counterparty: str | None = None  # optional, key into persona.counterparties
     name_patterns: list[str] | None = None  # Faker templates if no counterparty
-    pool_size: int = 5
+    pool_size: int = 5  # only with name patterns, how many are generated
+    pause_chance: float = 0  # per week: chance a pause starts
+    pause_weeks: int = 4  # pause lasts 1..pause_weeks weeks
+    incoming: bool = False  # optional, true = booked as income
 
     def __post_init__(self) -> None:
         if len(self.weekday_weights) != 7:
@@ -98,30 +101,45 @@ def random_amount(rule: WeeklyRule, rng: random.Random) -> str:
     return f"{value:.2f}"
 
 
+def random_purpose(rule: WeeklyRule, fake: Faker, rng: random.Random) -> str:
+    patterns = [rule.purpose] if isinstance(rule.purpose, str) else rule.purpose
+    return fake.numerify(fake.parse(rng.choice(patterns)))
+
+
 def make_weekly(
     persona: Persona, rule: WeeklyRule, fake: Faker, rng: random.Random
 ) -> Source:
     pool = counterparty_pool(persona, rule, fake, rng)
     current_week: tuple[int, int] | None = None
+    paused = 0
     done = 0
 
     def weekly(day: date, rng: random.Random) -> list[Transaction]:
-        nonlocal current_week, done
+        nonlocal current_week, done, paused
         week = (day.isocalendar().year, day.isocalendar().week)
         if week != current_week:
             current_week, done = week, 0
+            if paused:
+                paused -= 1
+            elif rule.pause_chance and rng.random() < rule.pause_chance:
+                paused = rng.randint(1, rule.pause_weeks)
+
+        if paused:
+            return []
 
         if rng.random() >= probability(rule, day, done):
             return []
 
+        book = inflow if rule.incoming else outflow
+
         done += 1
         return [
-            outflow(
+            book(
                 day,
                 persona,
                 rng.choice(pool),
                 random_amount(rule, rng),
-                rule.purpose,
+                random_purpose(rule, fake, rng),
             )
         ]
 
